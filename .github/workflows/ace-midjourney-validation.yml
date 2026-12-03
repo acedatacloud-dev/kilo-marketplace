@@ -1,0 +1,62 @@
+name: Validate Midjourney MCP candidate
+on:
+  push:
+    branches: [ci/kilo-midjourney-check-20261203]
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: pnpm
+          cache-dependency-path: bin/pnpm-lock.yaml
+      - name: Install upstream dependencies
+        run: pnpm --dir bin install --frozen-lockfile
+      - name: Generate the catalog and run upstream tests
+        run: |
+          set -euo pipefail
+          pnpm --dir bin exec tsx generate-mcps-marketplace.ts
+          git diff --exit-code -- mcps/marketplace.yaml
+          sha256sum mcps/marketplace.yaml > "$RUNNER_TEMP/generated.sha256"
+          pnpm --dir bin exec tsx generate-mcps-marketplace.ts
+          sha256sum --check "$RUNNER_TEMP/generated.sha256"
+          git show 6c1b4543cac1d45a80bf5904e4b69ac315117323:mcps/marketplace.yaml > "$RUNNER_TEMP/base.yaml"
+          cd bin
+          node --input-type=module - "$RUNNER_TEMP/base.yaml" ../mcps/marketplace.yaml <<'JS'
+          import fs from "node:fs"
+          import assert from "node:assert/strict"
+          import YAML from "yaml"
+          const [original, candidate] = process.argv.slice(2)
+          const base = YAML.parse(fs.readFileSync(original, "utf8")).items
+          const entries = YAML.parse(fs.readFileSync(candidate, "utf8")).items
+          const id = "midjourney-acedatacloud"
+          assert.deepEqual(entries.filter(entry => entry.id !== id), base)
+          assert.equal(entries.length, base.length + 1)
+          const item = entries.find(entry => entry.id === id)
+          assert.match(item.description, /existing Midjourney API access/)
+          for (const method of item.content) JSON.parse(method.content)
+          JS
+          pnpm test
+          pnpm run typecheck:mcps
+          pnpm run typecheck:plugins
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check published wheel and native MCP discovery
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/wheel"
+          python -m pip download --no-deps --dest "$RUNNER_TEMP/wheel" mcp-midjourney==2026.12.3.0
+          echo "fd7d13ca4a0ef139d750e0ae6d9eb756324011db0d8a6e514b10d873ea4ff7db  $RUNNER_TEMP/wheel/mcp_midjourney-2026.12.3.0-py3-none-any.whl" | sha256sum --check
+          python -m pip install "$RUNNER_TEMP/wheel/mcp_midjourney-2026.12.3.0-py3-none-any.whl"
+          python .ci/verify-midjourney.py
